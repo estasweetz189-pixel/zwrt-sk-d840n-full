@@ -1,11 +1,8 @@
-name: Build ZWRT SK-D840N full (4 plugins, no dae)
+name: Build ZWRT SK-D840N (prism only)
 
-# SK-D840N（创维，ZX279133，zxboot-ubi）云编译。
-# 插件集合与 SG350H full 构建保持一致（同上游 fxfall/ZWRT，未修改源码）：
-#   luci-app-zte-iptv (+ zte-iptv-omcproxy / zte-iptv-msd)  package/zte/
-#   luci-app-prism                                          package/fxfall/luci-app-prism
-#   luci-app-flowproxy                                      package/fxfall/luci-app-flowproxy
-#   mcfast                                                  package/network/services/mcfast
+# SK-D840N（创维，ZX279133，zxboot-ubi）云编译，上游 fxfall/ZWRT，未修改源码。
+# 只保留 1 个插件：luci-app-prism（package/fxfall/luci-app-prism）。
+# 不含 dae / mcfast / luci-app-zte-iptv / zte-iptv-omcproxy / zte-iptv-msd / luci-app-flowproxy。
 
 on:
   workflow_dispatch:
@@ -23,13 +20,13 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-sk840n-full
+  group: build-sk840n-prism
   cancel-in-progress: false
 
 env:
   DEVICE: skyworth_sk-d840n
   DEVICE_LABEL: SK-D840N
-  VARIANT: full
+  VARIANT: prism
   UPSTREAM: fxfall/ZWRT
   UPSTREAM_REF: master
 
@@ -65,12 +62,7 @@ jobs:
             ca-certificates subversion libelf-dev swig time patch \
             autoconf automake autopoint bzip2 libtool pkg-config libzstd-dev \
             cpio device-tree-compiler lzma xz-utils
-          echo "--- host LLVM 版本检查"
           clang --version | head -1
-          for t in clang llc opt llvm-dis llvm-strip; do
-            printf '%-12s %s\n' "$t" "$(command -v $t || echo MISSING)"
-          done
-          pahole --version || true
 
       - name: Clone upstream ${{ env.UPSTREAM }}
         run: |
@@ -79,19 +71,14 @@ jobs:
           echo "UPSTREAM_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
           git log -1 --format='%h %ad %s' --date=iso
 
-      - name: Preflight - device and plugin sources exist
+      - name: Preflight - device and prism source exist
         working-directory: ZWRT
         run: |
           set -e
           for f in \
             target/linux/zte/image/boards/community/skyworth_sk-d840n.mk \
             target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-skyworth-sk-d840n.dts \
-            package/zte/luci-app-zte-iptv/Makefile \
-            package/zte/zte-iptv-omcproxy/Makefile \
-            package/zte/zte-iptv-msd/Makefile \
-            package/fxfall/luci-app-prism/Makefile \
-            package/fxfall/luci-app-flowproxy/Makefile \
-            package/network/services/mcfast/Makefile
+            package/fxfall/luci-app-prism/Makefile
           do
             test -f "$f" || { echo "::error::缺少 $f"; exit 1; }
             echo "OK   $f"
@@ -110,10 +97,9 @@ jobs:
           path: ZWRT/dl
           key: zwrt-dl-${{ env.DEVICE }}-${{ env.VARIANT }}-${{ github.run_id }}
           restore-keys: |
-            zwrt-dl-${{ env.DEVICE }}-${{ env.VARIANT }}-
             zwrt-dl-${{ env.DEVICE }}-
 
-      - name: Configure ${{ env.DEVICE_LABEL }} + plugins
+      - name: Configure ${{ env.DEVICE_LABEL }} + prism only
         working-directory: ZWRT
         run: |
           cat > .config <<EOF
@@ -122,30 +108,16 @@ jobs:
           CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
           CONFIG_TARGET_ROOTFS_INITRAMFS=y
 
-          # DEVEL 让 BPF_TOOLCHAIN 选择项显形，否则会源码编译 LLVM
-          CONFIG_DEVEL=y
-          CONFIG_BPF_TOOLCHAIN_HOST=y
-
-          # mcfast / BPF 程序依赖内核 BTF（CO-RE）
-          CONFIG_KERNEL_DEBUG_INFO=y
-          # CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set
-          CONFIG_KERNEL_DEBUG_INFO_BTF=y
-          # CONFIG_KERNEL_DEBUG_INFO_BTF_MODULES is not set
-          CONFIG_KERNEL_BPF_EVENTS=y
-
-          # 五个插件（与 SG350H full 一致）
-          CONFIG_PACKAGE_luci-app-zte-iptv=y
-          CONFIG_PACKAGE_zte-iptv-omcproxy=y
-          CONFIG_PACKAGE_zte-iptv-msd=y
           CONFIG_PACKAGE_luci-app-prism=y
-          CONFIG_PACKAGE_luci-app-flowproxy=y
-          CONFIG_PACKAGE_mcfast=y
           EOF
+
+          UNSET_SYMS="CONFIG_PACKAGE_dae CONFIG_PACKAGE_mcfast CONFIG_PACKAGE_luci-app-zte-iptv \
+          CONFIG_PACKAGE_zte-iptv-omcproxy CONFIG_PACKAGE_zte-iptv-msd CONFIG_PACKAGE_luci-app-flowproxy"
 
           check() {
             echo "--- 目标/设备符号"
             grep -E '^CONFIG_TARGET_(zte|zte_zx279133|zte_zx279133_DEVICE|ROOTFS_INITRAMFS)' .config | sort
-            echo "--- 逐个校验"
+            echo "--- 正向断言"
             FAIL=0
             if ! grep -qx "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config; then
               echo "MISS CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y"
@@ -154,46 +126,34 @@ jobs:
             else
               echo "OK   CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y"
             fi
-            for sym in \
-              CONFIG_PACKAGE_luci-app-zte-iptv \
-              CONFIG_PACKAGE_zte-iptv-omcproxy \
-              CONFIG_PACKAGE_zte-iptv-msd \
-              CONFIG_PACKAGE_luci-app-prism \
-              CONFIG_PACKAGE_luci-app-flowproxy \
-              CONFIG_PACKAGE_mcfast \
-              CONFIG_BPF_TOOLCHAIN_HOST \
-              CONFIG_KERNEL_DEBUG_INFO_BTF
-            do
-              if grep -qx "${sym}=y" .config; then
-                echo "OK   ${sym}"
-              else
-                echo "MISS ${sym}"
-                FAIL=1
-              fi
-            done
-            if grep -qx 'CONFIG_USE_LLVM_BUILD=y' .config; then
-              echo "BAD  回退到源码编译 LLVM（CONFIG_USE_LLVM_BUILD=y）"
+            if grep -qx 'CONFIG_PACKAGE_luci-app-prism=y' .config; then
+              echo "OK   CONFIG_PACKAGE_luci-app-prism=y"
+            else
+              echo "MISS CONFIG_PACKAGE_luci-app-prism=y"
               FAIL=1
             fi
+            echo "--- 反向断言（必须都没开）"
+            for sym in $UNSET_SYMS; do
+              if grep -qx "${sym}=y" .config; then
+                echo "BAD  ${sym}=y 被打开了"
+                FAIL=1
+              else
+                echo "OK   ${sym} 未启用"
+              fi
+            done
             return $FAIL
           }
 
           make defconfig 2>&1 | tee defconfig.log
-          echo "--- defconfig WARNING"
-          grep -i '^warning' defconfig.log || echo "(无)"
 
           if ! check; then
-            echo "==> 第一轮有符号被 Kconfig 丢弃，追加后重跑一次 defconfig"
+            echo "==> 第一轮有符号被 Kconfig 丢弃/误开，修正后重跑一次 defconfig"
+            for sym in $UNSET_SYMS; do
+              ./scripts/config -d "${sym#CONFIG_}" || true
+            done
             cat >> .config <<EOF
           CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
-          CONFIG_PACKAGE_luci-app-zte-iptv=y
-          CONFIG_PACKAGE_zte-iptv-omcproxy=y
-          CONFIG_PACKAGE_zte-iptv-msd=y
           CONFIG_PACKAGE_luci-app-prism=y
-          CONFIG_PACKAGE_luci-app-flowproxy=y
-          CONFIG_PACKAGE_mcfast=y
-          CONFIG_BPF_TOOLCHAIN_HOST=y
-          CONFIG_KERNEL_DEBUG_INFO_BTF=y
           EOF
             make defconfig 2>&1 | tee -a defconfig.log
             if ! check; then
@@ -201,7 +161,7 @@ jobs:
               exit 1
             fi
           fi
-          echo "✓ 全部关键符号就绪"
+          echo "✓ 设备符号 + prism 就绪，其余插件确认未启用"
 
       - name: Download sources
         working-directory: ZWRT
@@ -214,35 +174,31 @@ jobs:
           make -j"$(nproc)" 2>&1 | tee build.log
           df -h /
 
-      - name: Verify kernel BTF and image packages
+      - name: Verify image contents
         working-directory: ZWRT
         run: |
-          kcfg=$(find build_dir -maxdepth 4 -name ".config" -path "*linux*" | head -1)
-          echo "kernel config: $kcfg"
-          if [ -n "$kcfg" ] && grep -qx 'CONFIG_DEBUG_INFO_BTF=y' "$kcfg"; then
-            echo "OK   内核已启用 BTF（mcfast CO-RE 可用）"
-          else
-            echo "::warning::内核 BTF 未生效，mcfast 的 CO-RE 可能不可用"
-          fi
-
           man=$(find bin/targets -name '*.manifest' | head -1)
           echo "manifest: $man"
           cat "$man"
-          for p in luci-app-zte-iptv zte-iptv-omcproxy zte-iptv-msd luci-app-prism luci-app-flowproxy mcfast; do
-            grep -qE "^${p} " "$man" || { echo "::error::镜像里没有 $p"; exit 1; }
-            echo "OK   镜像包含 $p"
+
+          grep -qE '^luci-app-prism ' "$man" || { echo "::error::镜像里没有 luci-app-prism"; exit 1; }
+          echo "OK   镜像包含 luci-app-prism"
+
+          for p in dae mcfast luci-app-zte-iptv zte-iptv-omcproxy zte-iptv-msd luci-app-flowproxy; do
+            if grep -qE "^${p} " "$man"; then
+              echo "::error::镜像里出现了不该有的 ${p}"
+              exit 1
+            fi
+            echo "OK   镜像不含 ${p}"
           done
 
       - name: Collect images
         working-directory: ZWRT
         run: |
           mkdir -p ../out
-          find bin/targets -type f -print | sort
-          find bin/targets -type f \( -name '*skyworth_sk-d840n*' -o -name '*sysupgrade*' \
-            -o -name '*.itb' -o -name 'sha256sums' -o -name '*.manifest' \
+          find bin/targets -type f \( -name '*skyworth_sk-d840n*' -o -name 'sha256sums' \
             -o -name 'profiles.json' \) -exec cp -v {} ../out/ \;
           ls -lh ../out
-          du -sh ../out
           echo "IMAGE_COUNT=$(find ../out -type f | wc -l)" >> "$GITHUB_ENV"
 
       - name: Upload firmware artifact
@@ -279,7 +235,7 @@ jobs:
 
           ASSETS=$(cd out && ls -1 | sed 's/^/- `/; s/$/`/')
           NOTES=$(cat <<EOF
-          **${DEVICE_LABEL}（含 5 个插件）** 固件，纯编译上游 \`${UPSTREAM}\`，未修改源码。
+          **${DEVICE_LABEL}（仅 luci-app-prism）** 固件，纯编译上游 \`${UPSTREAM}\`，未修改源码。
 
           | 项目 | 内容 |
           |---|---|
@@ -289,10 +245,9 @@ jobs:
 
           ### 插件
 
-          - \`luci-app-zte-iptv\` + \`zte-iptv-omcproxy\` + \`zte-iptv-msd\`
-          - \`luci-app-prism\`
-          - \`luci-app-flowproxy\`
-          - \`mcfast\`
+          - \`luci-app-prism\`（唯一插件）
+
+          不含 \`dae\` / \`mcfast\` / \`luci-app-zte-iptv\` / \`zte-iptv-omcproxy\` / \`zte-iptv-msd\` / \`luci-app-flowproxy\`，构建内已做 manifest 反向断言。
 
           ### 产物
 
@@ -304,7 +259,6 @@ jobs:
           )
 
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            echo "release $TAG 已存在，覆盖资产"
             gh release upload "$TAG" out/* --repo "$REPO" --clobber
           else
             gh release create "$TAG" out/* --repo "$REPO" \
@@ -319,11 +273,10 @@ jobs:
         if: always()
         run: |
           {
-            echo "### ZWRT ${DEVICE_LABEL} / ${VARIANT} (no dae)"
+            echo "### ZWRT ${DEVICE_LABEL} / ${VARIANT} (prism only)"
             echo ""
             echo "- 上游: \`${UPSTREAM}@${UPSTREAM_SHA}\`"
             echo "- 设备: \`${DEVICE}\`"
             echo "- 结果: ${{ job.status }}"
-            echo "- 产物数: ${IMAGE_COUNT:-0}"
             echo "- Release: ${RELEASE_TAG:-（未发布）}"
           } >> "$GITHUB_STEP_SUMMARY"
