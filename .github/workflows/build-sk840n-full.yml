@@ -1,11 +1,10 @@
-name: Build ZWRT SK-D840N full (5 plugins)
+name: Build ZWRT SK-D840N full (4 plugins, no dae)
 
 # SK-D840N（创维，ZX279133，zxboot-ubi）云编译。
 # 插件集合与 SG350H full 构建保持一致（同上游 fxfall/ZWRT，未修改源码）：
 #   luci-app-zte-iptv (+ zte-iptv-omcproxy / zte-iptv-msd)  package/zte/
 #   luci-app-prism                                          package/fxfall/luci-app-prism
 #   luci-app-flowproxy                                      package/fxfall/luci-app-flowproxy
-#   dae                                                     package/network/services/dae
 #   mcfast                                                  package/network/services/mcfast
 
 on:
@@ -92,7 +91,6 @@ jobs:
             package/zte/zte-iptv-msd/Makefile \
             package/fxfall/luci-app-prism/Makefile \
             package/fxfall/luci-app-flowproxy/Makefile \
-            package/network/services/dae/Makefile \
             package/network/services/mcfast/Makefile
           do
             test -f "$f" || { echo "::error::缺少 $f"; exit 1; }
@@ -128,7 +126,7 @@ jobs:
           CONFIG_DEVEL=y
           CONFIG_BPF_TOOLCHAIN_HOST=y
 
-          # dae 的 eBPF 程序依赖内核 BTF
+          # mcfast / BPF 程序依赖内核 BTF（CO-RE）
           CONFIG_KERNEL_DEBUG_INFO=y
           # CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set
           CONFIG_KERNEL_DEBUG_INFO_BTF=y
@@ -141,7 +139,6 @@ jobs:
           CONFIG_PACKAGE_zte-iptv-msd=y
           CONFIG_PACKAGE_luci-app-prism=y
           CONFIG_PACKAGE_luci-app-flowproxy=y
-          CONFIG_PACKAGE_dae=y
           CONFIG_PACKAGE_mcfast=y
           EOF
 
@@ -163,7 +160,6 @@ jobs:
               CONFIG_PACKAGE_zte-iptv-msd \
               CONFIG_PACKAGE_luci-app-prism \
               CONFIG_PACKAGE_luci-app-flowproxy \
-              CONFIG_PACKAGE_dae \
               CONFIG_PACKAGE_mcfast \
               CONFIG_BPF_TOOLCHAIN_HOST \
               CONFIG_KERNEL_DEBUG_INFO_BTF
@@ -195,7 +191,6 @@ jobs:
           CONFIG_PACKAGE_zte-iptv-msd=y
           CONFIG_PACKAGE_luci-app-prism=y
           CONFIG_PACKAGE_luci-app-flowproxy=y
-          CONFIG_PACKAGE_dae=y
           CONFIG_PACKAGE_mcfast=y
           CONFIG_BPF_TOOLCHAIN_HOST=y
           CONFIG_KERNEL_DEBUG_INFO_BTF=y
@@ -225,15 +220,15 @@ jobs:
           kcfg=$(find build_dir -maxdepth 4 -name ".config" -path "*linux*" | head -1)
           echo "kernel config: $kcfg"
           if [ -n "$kcfg" ] && grep -qx 'CONFIG_DEBUG_INFO_BTF=y' "$kcfg"; then
-            echo "OK   内核已启用 BTF（dae 可用）"
+            echo "OK   内核已启用 BTF（mcfast CO-RE 可用）"
           else
-            echo "::warning::内核 BTF 未生效，dae 的 eBPF 功能可能不可用"
+            echo "::warning::内核 BTF 未生效，mcfast 的 CO-RE 可能不可用"
           fi
 
           man=$(find bin/targets -name '*.manifest' | head -1)
           echo "manifest: $man"
           cat "$man"
-          for p in luci-app-zte-iptv zte-iptv-omcproxy zte-iptv-msd luci-app-prism luci-app-flowproxy dae mcfast; do
+          for p in luci-app-zte-iptv zte-iptv-omcproxy zte-iptv-msd luci-app-prism luci-app-flowproxy mcfast; do
             grep -qE "^${p} " "$man" || { echo "::error::镜像里没有 $p"; exit 1; }
             echo "OK   镜像包含 $p"
           done
@@ -297,7 +292,6 @@ jobs:
           - \`luci-app-zte-iptv\` + \`zte-iptv-omcproxy\` + \`zte-iptv-msd\`
           - \`luci-app-prism\`
           - \`luci-app-flowproxy\`
-          - \`dae\`（已启用内核 BTF）
           - \`mcfast\`
 
           ### 产物
@@ -325,7 +319,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "### ZWRT ${DEVICE_LABEL} / ${VARIANT}"
+            echo "### ZWRT ${DEVICE_LABEL} / ${VARIANT} (no dae)"
             echo ""
             echo "- 上游: \`${UPSTREAM}@${UPSTREAM_SHA}\`"
             echo "- 设备: \`${DEVICE}\`"
