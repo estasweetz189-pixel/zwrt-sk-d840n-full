@@ -1,0 +1,335 @@
+name: Build ZWRT SK-D840N full (5 plugins)
+
+# SK-D840N（创维，ZX279133，zxboot-ubi）云编译。
+# 插件集合与 SG350H full 构建保持一致（同上游 fxfall/ZWRT，未修改源码）：
+#   luci-app-zte-iptv (+ zte-iptv-omcproxy / zte-iptv-msd)  package/zte/
+#   luci-app-prism                                          package/fxfall/luci-app-prism
+#   luci-app-flowproxy                                      package/fxfall/luci-app-flowproxy
+#   dae                                                     package/network/services/dae
+#   mcfast                                                  package/network/services/mcfast
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "自定义发布 tag（留空自动生成）"
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-sk840n-full
+  cancel-in-progress: false
+
+env:
+  DEVICE: skyworth_sk-d840n
+  DEVICE_LABEL: SK-D840N
+  VARIANT: full
+  UPSTREAM: fxfall/ZWRT
+  UPSTREAM_REF: master
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 355
+
+    steps:
+      - name: Show runner resources
+        run: |
+          nproc
+          free -h
+          df -h /
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /opt/az /usr/share/swift /var/lib/docker /var/lib/containerd \
+            /usr/local/go /usr/lib/jvm /usr/lib/mono /opt/microsoft
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang llvm lld dwarves \
+            flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3-distutils \
+            python3-setuptools rsync unzip zlib1g-dev file wget curl \
+            ca-certificates subversion libelf-dev swig time patch \
+            autoconf automake autopoint bzip2 libtool pkg-config libzstd-dev \
+            cpio device-tree-compiler lzma xz-utils
+          echo "--- host LLVM 版本检查"
+          clang --version | head -1
+          for t in clang llc opt llvm-dis llvm-strip; do
+            printf '%-12s %s\n' "$t" "$(command -v $t || echo MISSING)"
+          done
+          pahole --version || true
+
+      - name: Clone upstream ${{ env.UPSTREAM }}
+        run: |
+          git clone --depth 1 --branch "$UPSTREAM_REF" "https://github.com/$UPSTREAM.git" ZWRT
+          cd ZWRT
+          echo "UPSTREAM_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          git log -1 --format='%h %ad %s' --date=iso
+
+      - name: Preflight - device and plugin sources exist
+        working-directory: ZWRT
+        run: |
+          set -e
+          for f in \
+            target/linux/zte/image/boards/community/skyworth_sk-d840n.mk \
+            target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-skyworth-sk-d840n.dts \
+            package/zte/luci-app-zte-iptv/Makefile \
+            package/zte/zte-iptv-omcproxy/Makefile \
+            package/zte/zte-iptv-msd/Makefile \
+            package/fxfall/luci-app-prism/Makefile \
+            package/fxfall/luci-app-flowproxy/Makefile \
+            package/network/services/dae/Makefile \
+            package/network/services/mcfast/Makefile
+          do
+            test -f "$f" || { echo "::error::缺少 $f"; exit 1; }
+            echo "OK   $f"
+          done
+          grep -q 'define Device/skyworth_sk-d840n' target/linux/zte/image/boards/community/skyworth_sk-d840n.mk
+
+      - name: Update and install feeds
+        working-directory: ZWRT
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Restore download cache
+        uses: actions/cache@v4
+        with:
+          path: ZWRT/dl
+          key: zwrt-dl-${{ env.DEVICE }}-${{ env.VARIANT }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-dl-${{ env.DEVICE }}-${{ env.VARIANT }}-
+            zwrt-dl-${{ env.DEVICE }}-
+
+      - name: Configure ${{ env.DEVICE_LABEL }} + plugins
+        working-directory: ZWRT
+        run: |
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+
+          # DEVEL 让 BPF_TOOLCHAIN 选择项显形，否则会源码编译 LLVM
+          CONFIG_DEVEL=y
+          CONFIG_BPF_TOOLCHAIN_HOST=y
+
+          # dae 的 eBPF 程序依赖内核 BTF
+          CONFIG_KERNEL_DEBUG_INFO=y
+          # CONFIG_KERNEL_DEBUG_INFO_REDUCED is not set
+          CONFIG_KERNEL_DEBUG_INFO_BTF=y
+          # CONFIG_KERNEL_DEBUG_INFO_BTF_MODULES is not set
+          CONFIG_KERNEL_BPF_EVENTS=y
+
+          # 五个插件（与 SG350H full 一致）
+          CONFIG_PACKAGE_luci-app-zte-iptv=y
+          CONFIG_PACKAGE_zte-iptv-omcproxy=y
+          CONFIG_PACKAGE_zte-iptv-msd=y
+          CONFIG_PACKAGE_luci-app-prism=y
+          CONFIG_PACKAGE_luci-app-flowproxy=y
+          CONFIG_PACKAGE_dae=y
+          CONFIG_PACKAGE_mcfast=y
+          EOF
+
+          check() {
+            echo "--- 目标/设备符号"
+            grep -E '^CONFIG_TARGET_(zte|zte_zx279133|zte_zx279133_DEVICE|ROOTFS_INITRAMFS)' .config | sort
+            echo "--- 逐个校验"
+            FAIL=0
+            if ! grep -qx "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config; then
+              echo "MISS CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y"
+              grep -E '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y$' .config || true
+              FAIL=1
+            else
+              echo "OK   CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y"
+            fi
+            for sym in \
+              CONFIG_PACKAGE_luci-app-zte-iptv \
+              CONFIG_PACKAGE_zte-iptv-omcproxy \
+              CONFIG_PACKAGE_zte-iptv-msd \
+              CONFIG_PACKAGE_luci-app-prism \
+              CONFIG_PACKAGE_luci-app-flowproxy \
+              CONFIG_PACKAGE_dae \
+              CONFIG_PACKAGE_mcfast \
+              CONFIG_BPF_TOOLCHAIN_HOST \
+              CONFIG_KERNEL_DEBUG_INFO_BTF
+            do
+              if grep -qx "${sym}=y" .config; then
+                echo "OK   ${sym}"
+              else
+                echo "MISS ${sym}"
+                FAIL=1
+              fi
+            done
+            if grep -qx 'CONFIG_USE_LLVM_BUILD=y' .config; then
+              echo "BAD  回退到源码编译 LLVM（CONFIG_USE_LLVM_BUILD=y）"
+              FAIL=1
+            fi
+            return $FAIL
+          }
+
+          make defconfig 2>&1 | tee defconfig.log
+          echo "--- defconfig WARNING"
+          grep -i '^warning' defconfig.log || echo "(无)"
+
+          if ! check; then
+            echo "==> 第一轮有符号被 Kconfig 丢弃，追加后重跑一次 defconfig"
+            cat >> .config <<EOF
+          CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
+          CONFIG_PACKAGE_luci-app-zte-iptv=y
+          CONFIG_PACKAGE_zte-iptv-omcproxy=y
+          CONFIG_PACKAGE_zte-iptv-msd=y
+          CONFIG_PACKAGE_luci-app-prism=y
+          CONFIG_PACKAGE_luci-app-flowproxy=y
+          CONFIG_PACKAGE_dae=y
+          CONFIG_PACKAGE_mcfast=y
+          CONFIG_BPF_TOOLCHAIN_HOST=y
+          CONFIG_KERNEL_DEBUG_INFO_BTF=y
+          EOF
+            make defconfig 2>&1 | tee -a defconfig.log
+            if ! check; then
+              echo "::error::关键符号第二轮仍未生效，停止构建（见 defconfig.log）"
+              exit 1
+            fi
+          fi
+          echo "✓ 全部关键符号就绪"
+
+      - name: Download sources
+        working-directory: ZWRT
+        run: make -j"$(nproc)" download
+
+      - name: Build firmware
+        working-directory: ZWRT
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" 2>&1 | tee build.log
+          df -h /
+
+      - name: Verify kernel BTF and image packages
+        working-directory: ZWRT
+        run: |
+          kcfg=$(find build_dir -maxdepth 4 -name ".config" -path "*linux*" | head -1)
+          echo "kernel config: $kcfg"
+          if [ -n "$kcfg" ] && grep -qx 'CONFIG_DEBUG_INFO_BTF=y' "$kcfg"; then
+            echo "OK   内核已启用 BTF（dae 可用）"
+          else
+            echo "::warning::内核 BTF 未生效，dae 的 eBPF 功能可能不可用"
+          fi
+
+          man=$(find bin/targets -name '*.manifest' | head -1)
+          echo "manifest: $man"
+          cat "$man"
+          for p in luci-app-zte-iptv zte-iptv-omcproxy zte-iptv-msd luci-app-prism luci-app-flowproxy dae mcfast; do
+            grep -qE "^${p} " "$man" || { echo "::error::镜像里没有 $p"; exit 1; }
+            echo "OK   镜像包含 $p"
+          done
+
+      - name: Collect images
+        working-directory: ZWRT
+        run: |
+          mkdir -p ../out
+          find bin/targets -type f -print | sort
+          find bin/targets -type f \( -name '*skyworth_sk-d840n*' -o -name '*sysupgrade*' \
+            -o -name '*.itb' -o -name 'sha256sums' -o -name '*.manifest' \
+            -o -name 'profiles.json' \) -exec cp -v {} ../out/ \;
+          ls -lh ../out
+          du -sh ../out
+          echo "IMAGE_COUNT=$(find ../out -type f | wc -l)" >> "$GITHUB_ENV"
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-${{ env.DEVICE_LABEL }}-${{ env.VARIANT }}-${{ env.UPSTREAM_SHA }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}
+          path: |
+            ZWRT/build.log
+            ZWRT/defconfig.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Publish release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CUSTOM_TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          TAG="$CUSTOM_TAG"
+          if [ -z "$TAG" ]; then
+            TAG="zwrt-${DEVICE_LABEL}-${VARIANT}-$(date -u +%Y%m%d)-${UPSTREAM_SHA}"
+          fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
+          ASSETS=$(cd out && ls -1 | sed 's/^/- `/; s/$/`/')
+          NOTES=$(cat <<EOF
+          **${DEVICE_LABEL}（含 5 个插件）** 固件，纯编译上游 \`${UPSTREAM}\`，未修改源码。
+
+          | 项目 | 内容 |
+          |---|---|
+          | 上游 | [\`${UPSTREAM}\`](https://github.com/${UPSTREAM}) \`${UPSTREAM_SHA}\` |
+          | 设备 | \`${DEVICE}\` |
+          | 构建 | [run #${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) |
+
+          ### 插件
+
+          - \`luci-app-zte-iptv\` + \`zte-iptv-omcproxy\` + \`zte-iptv-msd\`
+          - \`luci-app-prism\`
+          - \`luci-app-flowproxy\`
+          - \`dae\`（已启用内核 BTF）
+          - \`mcfast\`
+
+          ### 产物
+
+          ${ASSETS}
+
+          \`*sysupgrade.bin\` 用于网页升级，\`*initramfs.itb\` 用于 TTL/TFTP 内存引导。
+          刷机前阅读上游 [docs/ttl-flash-sk-d840n.md](https://github.com/${UPSTREAM}/blob/${UPSTREAM_REF}/docs/ttl-flash-sk-d840n.md) 的分区红线。
+          EOF
+          )
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "release $TAG 已存在，覆盖资产"
+            gh release upload "$TAG" out/* --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" out/* --repo "$REPO" \
+              --title "ZWRT ${DEVICE_LABEL} ${VARIANT} ${TAG}" \
+              --notes "$NOTES" \
+              --target main \
+              --latest
+          fi
+          echo "https://github.com/${{ github.repository }}/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### ZWRT ${DEVICE_LABEL} / ${VARIANT}"
+            echo ""
+            echo "- 上游: \`${UPSTREAM}@${UPSTREAM_SHA}\`"
+            echo "- 设备: \`${DEVICE}\`"
+            echo "- 结果: ${{ job.status }}"
+            echo "- 产物数: ${IMAGE_COUNT:-0}"
+            echo "- Release: ${RELEASE_TAG:-（未发布）}"
+          } >> "$GITHUB_STEP_SUMMARY"
