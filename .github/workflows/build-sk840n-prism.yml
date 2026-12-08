@@ -269,6 +269,41 @@ jobs:
           fi
           echo "https://github.com/${{ github.repository }}/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Notify Bark
+        if: always()
+        env:
+          BARK_API: ${{ secrets.BARK_API }}
+          BARK_TOKEN: ${{ secrets.BARK_TOKEN }}
+          JOB_STATUS: ${{ job.status }}
+          MODEL_LABEL: "SK-D840N"
+          SUCCESS_WORD: "新固件已编译"
+          L1: "型号: SK-D840N（ZX279133，zxboot-ubi）"
+          L2: "上游: ${{ env.UPSTREAM }} ${{ env.UPSTREAM_REF }} @ ${{ env.UPSTREAM_SHA }}"
+          L3: "精简: 仅保留 luci-app-prism，不含 dae / mcfast / iptv / flowproxy"
+          L4: "产物: sysupgrade.bin（网页升级）+ initramfs.itb（TTL/TFTP）"
+        run: |
+          set -eu
+          if [ -z "${BARK_API:-}" ] || [ -z "${BARK_TOKEN:-}" ]; then
+            echo "Bark secrets not configured, skip"
+            exit 0
+          fi
+          case "${JOB_STATUS}" in
+            success) ICON="✅"; TEXT="成功" ;;
+            failure) ICON="❌"; TEXT="失败" ;;
+            cancelled) ICON="⚪"; TEXT="已取消" ;;
+            *) ICON="⚠️"; TEXT="结束" ;;
+          esac
+          if [ "${JOB_STATUS}" = "success" ]; then
+            TITLE="${ICON} ${MODEL_LABEL} ${SUCCESS_WORD}"
+          else
+            TITLE="${ICON} ${MODEL_LABEL} 编译${TEXT}"
+          fi
+          MSG=$(printf '%s\n%s\n%s\n%s' "${L1}" "${L2}" "${L3}" "${L4}")
+          jq -n --arg t "${BARK_TOKEN}" --arg title "${TITLE}" --arg msg "${MSG}" \
+            '{token:$t,title:$title,msg:$msg,url:"",issecure:0,sender:"GitHub Actions"}' \
+            | curl -sS -m 20 -X POST "${BARK_API}" -H 'Content-Type: application/json' --data @-
+          echo
+
       - name: Summary
         if: always()
         run: |
