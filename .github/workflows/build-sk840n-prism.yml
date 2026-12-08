@@ -69,7 +69,31 @@ jobs:
           git clone --depth 1 --branch "$UPSTREAM_REF" "https://github.com/$UPSTREAM.git" ZWRT
           cd ZWRT
           echo "UPSTREAM_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "UPSTREAM_FULL=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           git log -1 --format='%h %ad %s' --date=iso
+
+      - name: Collect upstream changes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          OLD=$(curl -sfL "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/state/last_built_commit" | tr -d '[:space:]' || true)
+          NEW="${UPSTREAM_FULL}"
+          {
+            echo "型号: SK-D840N"
+            echo "上游: ${{ env.UPSTREAM }}@${{ env.UPSTREAM_REF }} ${NEW:0:7}"
+          } > /tmp/bark_body.txt
+          if [ -n "${OLD}" ] && [ "${OLD}" != "${NEW}" ]; then
+            gh api "repos/${{ env.UPSTREAM }}/compare/${OLD}...${NEW}" \
+              --jq '.commits[] | "- " + .sha[0:7] + " " + (.commit.message | split("\n")[0])' > /tmp/all_changes.txt || true
+            TOTAL=$(wc -l < /tmp/all_changes.txt | tr -d ' ')
+            echo "更新 ${TOTAL} 个提交:" >> /tmp/bark_body.txt
+            head -10 /tmp/all_changes.txt >> /tmp/bark_body.txt
+            if [ "${TOTAL}" -gt 10 ]; then echo "- …另有 $((TOTAL-10)) 条" >> /tmp/bark_body.txt; fi
+          else
+            echo "上游无新提交" >> /tmp/bark_body.txt
+          fi
+          cat /tmp/bark_body.txt
 
       - name: Preflight - device and prism source exist
         working-directory: ZWRT
@@ -277,10 +301,7 @@ jobs:
           JOB_STATUS: ${{ job.status }}
           MODEL_LABEL: "SK-D840N"
           SUCCESS_WORD: "新固件已编译"
-          L1: "型号: SK-D840N（ZX279133，zxboot-ubi）"
-          L2: "上游: ${{ env.UPSTREAM }} ${{ env.UPSTREAM_REF }} @ ${{ env.UPSTREAM_SHA }}"
-          L3: "精简: 仅保留 luci-app-prism，不含 dae / mcfast / iptv / flowproxy"
-          L4: "产物: sysupgrade.bin（网页升级）+ initramfs.itb（TTL/TFTP）"
+
         run: |
           set -eu
           if [ -z "${BARK_API:-}" ] || [ -z "${BARK_TOKEN:-}" ]; then
@@ -298,11 +319,30 @@ jobs:
           else
             TITLE="${ICON} ${MODEL_LABEL} 编译${TEXT}"
           fi
-          MSG=$(printf '%s\n%s\n%s\n%s' "${L1}" "${L2}" "${L3}" "${L4}")
+          MSG=$(cat /tmp/bark_body.txt)
           jq -n --arg t "${BARK_TOKEN}" --arg title "${TITLE}" --arg msg "${MSG}" \
             '{token:$t,title:$title,msg:$msg,url:"",issecure:0,sender:"GitHub Actions"}' \
             | curl -sS -m 20 -X POST "${BARK_API}" -H 'Content-Type: application/json' --data @-
           echo
+
+      - name: Save built upstream commit
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          SHA="${UPSTREAM_FULL}"
+          CONTENT=$(printf '%s' "$SHA" | base64 -w0)
+          FILE_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/contents/last_built_commit?ref=state" --jq .sha 2>/dev/null || true)
+          if [ -n "${FILE_SHA}" ]; then
+            gh api -X PUT "repos/${GITHUB_REPOSITORY}/contents/last_built_commit" \
+              -f message="state: ${SHA:0:7}" -f content="${CONTENT}" -f branch="state" -f sha="${FILE_SHA}" >/dev/null
+          else
+            gh api -X PUT "repos/${GITHUB_REPOSITORY}/contents/last_built_commit" \
+              -f message="state: ${SHA:0:7}" -f content="${CONTENT}" -f branch="state" >/dev/null
+          fi
+          echo "saved ${SHA:0:7} to state branch"
+
 
       - name: Summary
         if: always()
